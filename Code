@@ -1,0 +1,225 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Wire.h>
+#include <Adafruit_ADS1X15.h>
+#include <DHT.h>
+#include <PMS.h>
+#include <Firebase_ESP_Client.h>
+
+// Firebase Helpers
+#include "addons/TokenHelper.h"
+#include "addons/RTDBHelper.h"
+
+/* ================= SETTINGS ================= */
+const char* ssid = "YOUR WIFI USER NAME";
+const char* password = "YOUR WIFI PASSWORD";
+
+/* ================= FIREBASE CONFIG ================= */
+#define API_KEY "YPUR FIREBASE API KEY"
+#define FIREBASE_HOST "YOUR FIREBASE HOST.firebaseio.com"
+
+/* ================= HARDWARE SETTINGS ================= */
+#define RXD2 16
+#define TXD2 17
+#define DHTPIN 4
+#define DHTTYPE DHT22
+float R0_CO = 10.0;  
+float R0_NOx = 30.0; 
+
+/* ================= OBJECTS ================= */
+WebServer server(80);
+Adafruit_ADS1115 ads;
+DHT dht(DHTPIN, DHTTYPE);
+PMS pms(Serial2);
+PMS::DATA data;
+
+FirebaseData fbdo;
+FirebaseAuth auth;
+FirebaseConfig config;
+
+/* ================= VARIABLES ================= */
+float pm25 = 0, pm10 = 0, co = 0, nox = 0, temp = 0, hum = 0;
+int aqi = 0;
+unsigned long lastSensorRead = 0;
+unsigned long lastFirebaseUpdate = 0;
+
+/* ================= AQI & SENSOR LOGIC ================= */
+int calculateSubIndex(float conc, float bps[], int levels[]) {
+  if (conc <= 0) return 0;
+  for (int i = 0; i < 6; i++) {
+    float bplo = (i == 0) ? 0 : bps[i - 1];
+    float bphi = bps[i];
+    if (conc >= bplo && conc <= bphi) {
+      int ilo = (i == 0) ? 0 : levels[i - 1];
+      int ihi = levels[i];
+      return round(((float)(ihi - ilo) / (bphi - bplo)) * (conc - bplo) + ilo);
+    }
+  }
+  return 500; 
+}
+
+int getIndianAQI(float p25, float p10) {
+  float pm25_bps[] = {30, 60, 90, 120, 250, 1000};
+  float pm10_bps[] = {50, 100, 250, 350, 430, 1000};
+  int aqi_levels[] = {50, 100, 200, 300, 400, 500};
+  int s25 = calculateSubIndex(p25, pm25_bps, aqi_levels);
+  int s10 = calculateSubIndex(p10, pm10_bps, aqi_levels);
+  return max(s25, s10);
+}
+
+float calculateCO(int adc) {
+  float voltage = adc * 0.125 / 1000.0; 
+  if (voltage < 0.1) return 0;
+  float Rs = ((3.3 - voltage) / voltage) * 10.0;
+  return 99.042 * pow((Rs / R0_CO), -1.518);
+}
+
+float calculateNOx(int adc) {
+  float voltage = adc * 0.125 / 1000.0; 
+  if (voltage < 0.1) return 0;
+  float Rs = ((3.3 - voltage) / voltage) * 10.0;
+  float ppm = 102.2 * pow((Rs / R0_NOx), -2.473);
+  return (ppm * 46.01 * 1000) / 24.45; 
+}
+
+/* ================= ORIGINAL HTML UI RESTORED ================= */
+const char webpage[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<style>
+body{margin:0;background:black;color:white;font-family:Arial;text-align:center;}
+h1{margin-top:30px;font-size:52px;letter-spacing:3px;}
+.top{display:flex;justify-content:space-between;padding:20px 80px;color:#66b2ff;font-size:40px;}
+.main{display:flex;justify-content:space-around;align-items:center;margin-top:30px;}
+.column{display:flex;flex-direction:column;gap:20px;}
+.card{width:300px;height:85px;background:#111;border-radius:15px;display:flex;justify-content:space-between;align-items:center;padding:0 25px;font-size:26px;}
+.value{font-size:34px;font-weight:bold;}
+.green{color:#3cff8f;} .orange{color:#ff9f1c;} .blue{color:#66ccff;} .red{color:#ff6b6b;}
+.aqiBox{width:260px;height:260px;background:#111;border-radius:15px;padding:20px;border:5px solid white;transition:all 0.5s ease;display:flex;flex-direction:column;align-items:center;justify-content:center;}
+.aqiTitle{font-size:30px;letter-spacing:4px;color:#aaa;}
+.aqiValue{font-size:72px;font-weight:bold;margin:10px 0;}
+.aqiStatus{font-size:26px;font-weight:bold;}
+.aqi-good{border:5px solid #00FF00 !important; box-shadow:0 0 20px #00FF00; color:#00FF00;}
+.aqi-moderate{border:5px solid orange !important; box-shadow:0 0 20px orange; color:orange;}
+.aqi-unhealthy{border:5px solid red !important; box-shadow:0 0 20px red; color:red;}
+.project-details {margin-top: 35px; font-size: 24px; color: #ddd; line-height: 1.6;}
+.highlight {color: #fff; font-weight: bold;}
+.footer{position:fixed;bottom:12px;width:100%;text-align:center;font-size:28px;font-weight:bold;color:#aaa;letter-spacing:1px;}
+</style>
+</head>
+<body>
+<h1>A.R KALSEKAR POLYTECHNIC, NEW PANVEL</h1>
+<div class="top"><div id="date"></div><div id="time"></div></div>
+<div class="main">
+  <div class="column">
+    <div class="card"><span class="green">PM2.5</span><span class="value green" id="pm25">--</span></div>
+    <div class="card"><span class="orange">CO</span><span class="value orange" id="co">--</span></div>
+    <div class="card"><span class="orange">TEMP</span><span class="value orange" id="temp">--</span></div>
+  </div>
+  <div class="aqiBox" id="aqiBox">
+    <div class="aqiTitle">AQI</div>
+    <div class="aqiValue" id="aqi">--</div>
+    <div class="aqiStatus" id="air">...</div>
+  </div>
+  <div class="column">
+    <div class="card"><span class="green">PM10</span><span class="value green" id="pm10">--</span></div>
+    <div class="card"><span class="red">NOx</span><span class="value red" id="nox">--</span></div>
+    <div class="card"><span class="blue">HUMIDITY</span><span class="value blue" id="hum">--</span></div>
+  </div>
+</div>
+<div class="project-details">
+  By: <span class="highlight">Muaaz A, Rafid T, Wakas T, Maazin M</span><br>
+  Guided by: <span class="highlight">Prof Sohail Kazi</span><br>
+  <span class="highlight">Batch 2025-26</span>
+</div>
+<script>
+function loadData(){
+ fetch("/data").then(r=>r.json()).then(d=>{
+  document.getElementById("pm25").innerText=d.pm25+" µg/m³";
+  document.getElementById("pm10").innerText=d.pm10+" µg/m³";
+  document.getElementById("co").innerText=d.co+" PPM";
+  document.getElementById("nox").innerText=d.nox+" µg/m³";
+  document.getElementById("temp").innerText=d.temp+" °C";
+  document.getElementById("hum").innerText=d.hum+" %";
+  document.getElementById("aqi").innerText=d.aqi;
+  let b=document.getElementById("aqiBox");let s=document.getElementById("air");
+  b.classList.remove("aqi-good","aqi-moderate","aqi-unhealthy");
+  if(d.aqi<=50){b.classList.add("aqi-good");s.innerText="HEALTHY";}
+  else if(d.aqi<=100){b.classList.add("aqi-moderate");s.innerText="MODERATE";}
+  else{b.classList.add("aqi-unhealthy");s.innerText="UNHEALTHY";}
+ });
+}
+setInterval(loadData,2000);
+function ut(){let d=new Date();document.getElementById("date").innerHTML="DATE: "+d.toLocaleDateString();document.getElementById("time").innerHTML="TIME: "+d.toLocaleTimeString();}
+setInterval(ut,1000); ut();
+</script>
+<div class="footer">Developed by Dept. of Mechanical Engineering</div>
+</body>
+</html>
+)rawliteral";
+
+/* ================= SYSTEM SETUP ================= */
+void setup() {
+  Serial.begin(115200);
+  Serial2.begin(9600, SERIAL_8N1, RXD2, TXD2);
+  dht.begin(); 
+  Wire.begin(21, 22); 
+  ads.begin();
+  ads.setGain(GAIN_ONE);
+  
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  // Firebase Init
+  config.api_key = API_KEY;
+  config.database_url = FIREBASE_HOST;
+  Firebase.signUp(&config, &auth, "", "");
+  config.token_status_callback = tokenStatusCallback;
+  Firebase.begin(&config, &auth);
+  Firebase.reconnectWiFi(true);
+
+  server.on("/", [](){ server.send_P(200, "text/html", webpage); });
+  server.on("/data", [](){
+    String json = "{\"pm25\":\"" + String(pm25,1) + "\",\"pm10\":\"" + String(pm10,1) + "\",\"co\":\"" + String(co,2) + "\",\"nox\":\"" + String(nox,1) + "\",\"temp\":\"" + String(temp,1) + "\",\"hum\":\"" + String(hum,1) + "\",\"aqi\":\"" + String(aqi) + "\"}";
+    server.send(200, "application/json", json);
+  });
+  server.begin();
+}
+
+/* ================= SYSTEM LOOP ================= */
+void loop() {
+  server.handleClient();
+  
+  if (pms.read(data)) {
+    pm25 = data.PM_AE_UG_2_5; 
+    pm10 = data.PM_AE_UG_10_0;
+    aqi = getIndianAQI(pm25, pm10);
+  }
+  
+  if (millis() - lastSensorRead > 2500) {
+    co = calculateCO(ads.readADC_SingleEnded(0));
+    nox = calculateNOx(ads.readADC_SingleEnded(1));
+    temp = dht.readTemperature();
+    hum = dht.readHumidity();
+    lastSensorRead = millis();
+  }
+
+  // Auto-Update Firebase every 10 seconds
+  if (Firebase.ready() && (millis() - lastFirebaseUpdate > 10000)) {
+    lastFirebaseUpdate = millis();
+    FirebaseJson json;
+    json.set("aqi", aqi);
+    json.set("pm25", pm25);
+    json.set("pm10", pm10);
+    json.set("co", co);
+    json.set("nox", nox);
+    json.set("temp", temp);
+    json.set("hum", hum);
+    Firebase.RTDB.setJSON(&fbdo, "/SensorData", &json);
+  }
+}
